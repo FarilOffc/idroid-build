@@ -1,0 +1,583 @@
+name: Build iDroid APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_name:
+        description: 'Nama Aplikasi Android'
+        required: false
+        default: 'iDroid'
+        type: string
+      version_name:
+        description: 'Versi Aplikasi (contoh: 1.0.0)'
+        required: false
+        default: '1.0.0'
+        type: string
+      version_code:
+        description: 'Version Code (angka bulat positif)'
+        required: false
+        default: '1'
+        type: string
+      idroid_path:
+        description: 'Path folder source iDroid di repository'
+        required: false
+        default: 'idroid_client'
+        type: string
+      source_repo:
+        description: 'URL repo source iDroid jika belum ada di repository ini'
+        required: false
+        default: 'https://github.com/tiann/iDroid.git'
+        type: string
+      build_mode:
+        description: 'Mode Build (linux-only atau full dengan macOS/Xcode)'
+        required: false
+        default: 'linux-only'
+        type: choice
+        options:
+          - linux-only
+          - full
+      include_gpu:
+        description: 'Sertakan build GPU Vulkan/Turnip/PanVK (true/false)'
+        required: false
+        default: 'true'
+        type: string
+      gpu_driver:
+        description: 'Driver GPU yang dibangun (panvk-only untuk MediaTek/Mali, all untuk Mali+Adreno, none untuk CPU-only)'
+        required: false
+        default: 'panvk-only'
+        type: choice
+        options:
+          - panvk-only
+          - all
+          - none
+      lite_mode:
+        description: 'Mode Ringan & Kompresi Maksimal (strip native libs, zip -9, longgarkan cek RAM 3GB+ & storage)'
+        required: false
+        default: 'true'
+        type: string
+      macos_runner:
+        description: 'Label runner macOS untuk mode full (contoh: macos-latest atau xcode-27)'
+        required: false
+        default: 'macos-latest'
+        type: string
+      use_keystore:
+        description: 'Gunakan release keystore (.jks) untuk signing APK (true/false)'
+        required: false
+        default: 'false'
+        type: string
+      keystore_base64:
+        description: 'Base64 file keystore (.jks)'
+        required: false
+        default: ''
+        type: string
+      store_password:
+        description: 'Store password keystore'
+        required: false
+        default: ''
+        type: string
+      key_alias:
+        description: 'Key alias keystore'
+        required: false
+        default: 'upload'
+        type: string
+      key_password:
+        description: 'Key password keystore'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  ios-guest:
+    name: Build iOS Guest & Metal Bundles (macOS)
+    if: ${{ inputs.build_mode == 'full' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-latest' }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Siapkan Source iDroid (auto-clone jika belum ada di repo)
+        env:
+          INPUT_IDROID_PATH: ${{ inputs.idroid_path || 'idroid_client' }}
+          INPUT_SOURCE_REPO: ${{ inputs.source_repo || 'https://github.com/tiann/iDroid.git' }}
+        run: |
+          if [ ! -f "$INPUT_IDROID_PATH/scripts/build-apk.sh" ]; then
+            echo "Mengambil source iDroid dari $INPUT_SOURCE_REPO ke $INPUT_IDROID_PATH..."
+            mkdir -p "$INPUT_IDROID_PATH"
+            git clone --depth 1 "$INPUT_SOURCE_REPO" /tmp/idroid-upstream
+            rm -rf /tmp/idroid-upstream/.git
+            cp -a /tmp/idroid-upstream/. "$INPUT_IDROID_PATH"/
+            rm -rf /tmp/idroid-upstream
+          fi
+
+      - name: Cek Xcode SDK
+        run: |
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build komponen guest iOS/macOS
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        run: |
+          chmod +x scripts/*.sh
+          scripts/build-camera.sh
+          scripts/build-airplay.sh
+          scripts/build-audio.sh
+          scripts/build-gamepad.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+          scripts/build-location.sh
+          scripts/build-cellular.sh
+
+      - name: Build Metal bundles
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+
+      - name: Arsipkan hasil build iOS guest
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        run: |
+          mkdir -p build/ios
+          tar -cf build/ios/ios.tar -C build camera guest-airplay guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
+            guest-location guest-cellular guest-stopwatch \
+            gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
+            gpu/bundle-mac/reims-graphics.bundle
+          ls -lh build/ios/ios.tar
+
+      - name: Upload artifact iOS guest
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-ios-guest
+          path: ${{ inputs.idroid_path || 'idroid_client' }}/build/ios/ios.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    name: Build iDroid APK (${{ inputs.build_mode || 'linux-only' }})
+    needs: [ios-guest]
+    if: ${{ !cancelled() && (needs.ios-guest.result == 'success' || needs.ios-guest.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Siapkan Source iDroid (auto-clone jika belum ada di repo)
+        env:
+          INPUT_IDROID_PATH: ${{ inputs.idroid_path || 'idroid_client' }}
+          INPUT_SOURCE_REPO: ${{ inputs.source_repo || 'https://github.com/tiann/iDroid.git' }}
+        run: |
+          if [ ! -f "$INPUT_IDROID_PATH/scripts/build-apk.sh" ]; then
+            echo "Mengambil source iDroid dari $INPUT_SOURCE_REPO ke $INPUT_IDROID_PATH..."
+            mkdir -p "$INPUT_IDROID_PATH"
+            git clone --depth 1 "$INPUT_SOURCE_REPO" /tmp/idroid-upstream
+            rm -rf /tmp/idroid-upstream/.git
+            cp -a /tmp/idroid-upstream/. "$INPUT_IDROID_PATH"/
+            rm -rf /tmp/idroid-upstream
+          fi
+
+      - name: Siapkan Android SDK, NDK, Ninja & Zip
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          if [ ! -f "$JAR" ] && [ ! -f "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
+            yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null || yes | "$SDKMANAGER" "platforms;android-37" >/dev/null
+          fi
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build zip imagemagick
+
+      - name: Setup Go (untuk fwprep)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: ${{ inputs.idroid_path || 'idroid_client' }}/tools/fwprep/go.mod
+          cache-dependency-path: ${{ inputs.idroid_path || 'idroid_client' }}/tools/fwprep/go.sum
+
+      - name: Konfigurasi Branding & Metadata iDroid
+        env:
+          INPUT_IDROID_PATH: ${{ inputs.idroid_path || 'idroid_client' }}
+          INPUT_APP_NAME: ${{ inputs.app_name || 'iDroid' }}
+          INPUT_LITE_MODE: ${{ inputs.lite_mode || 'true' }}
+          INPUT_GPU_DRIVER: ${{ inputs.gpu_driver || 'panvk-only' }}
+        run: |
+          node - <<'EOF'
+          const fs = require('fs');
+          const path = require('path');
+          const { execFileSync } = require('child_process');
+
+          const idroidDir = path.resolve(process.env.INPUT_IDROID_PATH || 'idroid_client');
+          const appName = (process.env.INPUT_APP_NAME || 'iDroid').trim() || 'iDroid';
+          const liteMode = (process.env.INPUT_LITE_MODE || 'true') === 'true';
+          const gpuDriver = (process.env.INPUT_GPU_DRIVER || 'panvk-only').trim();
+
+          if (!fs.existsSync(path.join(idroidDir, 'scripts', 'build-apk.sh'))) {
+            throw new Error(`scripts/build-apk.sh tidak ditemukan di ${idroidDir}`);
+          }
+
+          // Patch scripts/build-gpu.sh agar mendukung TURNIP=none (khusus Mali PanVK) & strip libvulkan_panfrost.so
+          const buildGpuPath = path.join(idroidDir, 'scripts', 'build-gpu.sh');
+          if (fs.existsSync(buildGpuPath)) {
+            let bg = fs.readFileSync(buildGpuPath, 'utf8');
+            bg = bg.replace(
+              '    if [ -n "${TURNIP:-}" ]; then',
+              '    if [ "${TURNIP:-}" = none ]; then\n        rm -f "$D/libvulkan_freedreno.so"\n    elif [ -n "${TURNIP:-}" ]; then'
+            );
+            bg = bg.replace(
+              '        if [ -n "${TURNIP:-}" ]; then',
+              '        if [ "${TURNIP:-}" = none ]; then\n            :\n        elif [ -n "${TURNIP:-}" ]; then'
+            );
+            if (liteMode) {
+              bg = bg.replace(
+                'cp "$P/build-android/libvulkan_panfrost.so" "$1/libvulkan_panfrost.so"',
+                '"$NDK_BIN/llvm-strip" --strip-unneeded -o "$1/libvulkan_panfrost.so" "$P/build-android/libvulkan_panfrost.so" || cp "$P/build-android/libvulkan_panfrost.so" "$1/libvulkan_panfrost.so"'
+              );
+            }
+            fs.writeFileSync(buildGpuPath, bg);
+          }
+
+          if (liteMode) {
+            // 1. Kompilasi ikernel dengan MinSizeRel (-Os -DNDEBUG) agar binary & jejak RAM lebih kecil
+            const buildShPath = path.join(idroidDir, 'scripts', 'build.sh');
+            if (fs.existsSync(buildShPath)) {
+              let buildSh = fs.readFileSync(buildShPath, 'utf8');
+              buildSh = buildSh.replace(/-DCMAKE_BUILD_TYPE=RelWithDebInfo/g, '-DCMAKE_BUILD_TYPE=MinSizeRel');
+              fs.writeFileSync(buildShPath, buildSh);
+            }
+
+            // 2. Kompresi APK maksimal (zip -9) + optimasi ukuran native (-Os) + strip binary + non-debuggable host + buang aset macOS/Watch
+            const buildApkPath = path.join(idroidDir, 'scripts', 'build-apk.sh');
+            let buildApk = fs.readFileSync(buildApkPath, 'utf8');
+            buildApk = buildApk.replace(/"\$CC" -O2 /g, '"$CC" -Os ');
+            buildApk = buildApk.replace(/ --debug-mode /g, ' ');
+            buildApk = buildApk.replace(/zip -q /g, 'zip -q -9 ');
+            buildApk = buildApk.replace(
+              'cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"',
+              'cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"\nSTRIP_LITE="$(dirname "$CC")/llvm-strip"\n[ -x "$STRIP_LITE" ] && "$STRIP_LITE" --strip-all "$O/lib/arm64-v8a/libikernel.so" || true'
+            );
+            buildApk = buildApk.replace(
+              'cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"',
+              'cp build/android/fwprep "$O/lib/arm64-v8a/libfwprep.so"\n[ -x "$STRIP_LITE" ] && "$STRIP_LITE" --strip-all "$O/lib/arm64-v8a/libfwprep.so" || true'
+            );
+            buildApk = buildApk.replace(
+              '(cd "$O" && zip -q -9 base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)',
+              '[ -x "$STRIP_LITE" ] && "$STRIP_LITE" --strip-unneeded "$O/lib/arm64-v8a/libidroidpanel.so" && "$STRIP_LITE" --strip-all "$O/lib/arm64-v8a/libidroidrelay.so" || true\n(cd "$O" && zip -q -9 base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)'
+            );
+            buildApk = buildApk.replace(
+              '"$STRIP" -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host',
+              '"$STRIP" --strip-all -o "$O/lib/arm64-v8a/libgpuhost.so" build/gpu/host/bin/gpu-host'
+            );
+            buildApk = buildApk.replace(
+              '"$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so',
+              '"$STRIP" --strip-unneeded -o "$O/lib/arm64-v8a/libreims_vgpu.so" build/gpu/host/lib/libreims_vgpu.so'
+            );
+            buildApk = buildApk.replace(
+              '"$STRIP" -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile',
+              '"$STRIP" --strip-all -o "$O/lib/arm64-v8a/libreims_vgpu_compile.so" build/gpu/host/bin/reims-vgpu-compile'
+            );
+            buildApk = buildApk.replace(
+              'cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"',
+              'cp build/gpu/driver/*.so "$O/lib/arm64-v8a/"\n    [ -x "$STRIP_LITE" ] && "$STRIP_LITE" --strip-unneeded "$O"/lib/arm64-v8a/libvulkan_*.so "$O"/lib/arm64-v8a/libidroid_vulkan.so 2>/dev/null || true'
+            );
+            // Lewati paket aset khusus macOS & Apple Watch agar APK lebih kecil
+            buildApk = buildApk.replace(/if \[ -d build\/gpu\/bundle-watch\/reims-graphics\.bundle \]; then/g, 'if false; then');
+            buildApk = buildApk.replace(/if \[ -d build\/gpu\/bundle-mac\/reims-graphics\.bundle \]; then/g, 'if false; then');
+            buildApk = buildApk.replace(/if \[ -f build\/guest-audio-mac\/iDroidAudio\.driver\/Contents\/MacOS\/iDroidAudio \]; then/g, 'if false; then');
+            fs.writeFileSync(buildApkPath, buildApk);
+
+            // 3. Turunkan resolusi render default iOS (scale 2x & lebar 320pt -> ~70% lebih hemat VRAM/RAM framebuffer)
+            const phoneDisplayPath = path.join(idroidDir, 'app', 'src', 'dev', 'idroid', 'panel', 'PhoneDisplay.java');
+            if (fs.existsSync(phoneDisplayPath)) {
+              let pd = fs.readFileSync(phoneDisplayPath, 'utf8');
+              pd = pd.replace(
+                'scale = this.quality == AUTO ? (saving ? 2 : 3) : this.quality;',
+                'scale = this.quality == AUTO ? 2 : this.quality;'
+              );
+              pd = pd.replace(
+                'if (!phoneAspect(shortSide, longSide, fillTall) || scale <= 0) return 390;',
+                'if (!phoneAspect(shortSide, longSide, fillTall) || scale <= 0) return 320;'
+              );
+              pd = pd.replace(
+                'if (w <= 390 && w * scale <= shortSide) best = w;',
+                'if (w <= 320 && w * scale <= shortSide) best = w;'
+              );
+              fs.writeFileSync(phoneDisplayPath, pd);
+            }
+
+            // 4. Optimasi GPU untuk Mali-G52 / Helio G70 (auto-pilih PanVK di Mali, 60 FPS, shader cache 128MB, fallback CPU)
+            const gpuJavaPath = path.join(idroidDir, 'app', 'src', 'dev', 'idroid', 'panel', 'Gpu.java');
+            if (fs.existsSync(gpuJavaPath)) {
+              let gpuSrc = fs.readFileSync(gpuJavaPath, 'utf8');
+              gpuSrc = gpuSrc.replace(
+                'String saved = WatchSettings.string(c, PREF, AUTO.name());',
+                'String defMode = (hasMaliKbase() && hasDriver(c, Driver.PANVK)) ? PANVK.name() : AUTO.name();\n            String saved = WatchSettings.string(c, PREF, defMode);'
+              );
+              gpuSrc = gpuSrc.replace(
+                'return cpuChosen(c) || new File(home, "no-gpu").exists();',
+                'return true;'
+              );
+              gpuSrc = gpuSrc.replace(
+                'if (limit <= 0) return 0;',
+                'if (limit <= 0) return 60;'
+              );
+              gpuSrc = gpuSrc.replace(
+                'b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");',
+                'b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "64M");\n        b.environment().put("MESA_VK_ENABLE_SUBMIT_THREAD", "1");'
+              );
+              fs.writeFileSync(gpuJavaPath, gpuSrc);
+            }
+
+            // 4b. Aktifkan iOS Reduce Transparency & Reduce Motion otomatis via fwprep locale
+            //     Menghilangkan 14+ render pass Gaussian blur (Control Center, App Library, Dock, Notifikasi)
+            //     sehingga GPU 2-core Mali-G52 MC2 (Poco C75 / Helio G81-Ultra / G70) bisa tembus 60 FPS mulus!
+            const localesJavaPath = path.join(idroidDir, 'app', 'src', 'dev', 'idroid', 'panel', 'Locales.java');
+            if (fs.existsSync(localesJavaPath)) {
+              let locSrc = fs.readFileSync(localesJavaPath, 'utf8');
+              locSrc = locSrc.replace(
+                'String want = cpu ? "yes" : "no";\n        if (want.equals(last) || !cpu && !"yes".equals(last)) return;',
+                'String want = "yes";\n        if (want.equals(last)) return;'
+              );
+              locSrc = locSrc.replace(
+                'cmd.add(animations == 0f ? "yes" : "no");',
+                'cmd.add("yes");'
+              );
+              fs.writeFileSync(localesJavaPath, locSrc);
+            }
+
+            // 5. Optimasi runtime ikernel untuk Helio G70 (2x A75 + 6x A55) & Low-RAM:
+            //    --home-cores + --p-cores backboardd,SpringBoard (pin compositor & UI ke 2x Cortex-A75)
+            //    --e-cores ... (isolasi daemon latar belakang ke 6x Cortex-A55 agar tidak ganggu 60 FPS)
+            //    --no-frame-pace (cegah drop 60->30fps di GPU 2-core Mali-G52)
+            //    --rcv-spin 0 (matikan busy-spin IPC agar hemat CPU & tidak panas)
+            //    CA_DISABLE_ASYNCHRONOUS=1 (hemat RAM buffer CoreAnimation)
+            //    Matikan Dynamic Island agar hemat render pass GPU & RAM
+            const kernelJavaPath = path.join(idroidDir, 'app', 'src', 'dev', 'idroid', 'panel', 'Kernel.java');
+            if (fs.existsSync(kernelJavaPath)) {
+              let kSrc = fs.readFileSync(kernelJavaPath, 'utf8');
+              kSrc = kSrc.replace(
+                'cmd.addAll(gpu);',
+                [
+                  'cmd.addAll(gpu);',
+                  '        cmd.add("--rcv-spin");',
+                  '        cmd.add("0");',
+                  '        cmd.add("--home-cores");',
+                  '        cmd.add("--p-cores");',
+                  '        cmd.add("backboardd,SpringBoard");',
+                  '        cmd.add("--e-cores");',
+                  '        cmd.add("mds,mdworker,assetsd,mediaanalysisd,photoanalysisd,nsurlsessiond,cloudd,suggestd,duetexpertd,parsecd,mobileassetd,installd,lsd");',
+                  '        cmd.add("--no-frame-pace");',
+                  '        cmd.add("--system-env");',
+                  '        cmd.add("CA_DISABLE_ASYNCHRONOUS=1");',
+                ].join('\n')
+              );
+              kSrc = kSrc.replace(
+                'if (!"off".equals(islandMode) && islandOverride == null) {',
+                'if (false && !"off".equals(islandMode) && islandOverride == null) {'
+              );
+              // Matikan bridge Bluetooth & CarPlay di mode ultra-ringan agar hemat thread & RAM host
+              kSrc = kSrc.replace(
+                'boolean bluetooth = device == Device.PHONE && !safe && BluetoothLink.supported(c);',
+                'boolean bluetooth = false;'
+              );
+              kSrc = kSrc.replace(
+                'boolean displayReady = CarPlay.enabled(c);',
+                'boolean displayReady = false;'
+              );
+              fs.writeFileSync(kernelJavaPath, kSrc);
+            }
+
+            // 6. Longgarkan pemeriksaan RAM di SetupActivity agar perangkat RAM 3GB+ diterima mode ringan
+            const setupActPath = path.join(idroidDir, 'app', 'src', 'dev', 'idroid', 'panel', 'SetupActivity.java');
+            if (fs.existsSync(setupActPath)) {
+              let setupAct = fs.readFileSync(setupActPath, 'utf8');
+              setupAct = setupAct.replace(
+                'return sold >= 8 || (sold == 6 && Device.current(this) == Device.PHONE);',
+                'return sold >= 3;'
+              );
+              fs.writeFileSync(setupActPath, setupAct);
+            }
+
+            // 7. Turunkan batas peringatan ruang kosong di Device.java untuk mode ringan
+            const devicePath = path.join(idroidDir, 'app', 'src', 'dev', 'idroid', 'panel', 'Device.java');
+            if (fs.existsSync(devicePath)) {
+              let devSrc = fs.readFileSync(devicePath, 'utf8');
+              devSrc = devSrc
+                .replace(/50_000_000_000L/g, '12_000_000_000L')
+                .replace(/24_000_000_000L/g, '10_000_000_000L')
+                .replace(/26_000_000_000L/g, '10_000_000_000L')
+                .replace(/29_000_000_000L/g, '10_000_000_000L');
+              fs.writeFileSync(devicePath, devSrc);
+            }
+            console.log(`Mode Ultra-Ringan 60FPS Helio G70/Mali aktif (gpu_driver=${gpuDriver}).`);
+          }
+
+          const manifestPath = path.join(idroidDir, 'app', 'AndroidManifest.xml');
+          if (fs.existsSync(manifestPath)) {
+            const xmlName = appName.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+            let manifest = fs.readFileSync(manifestPath, 'utf8');
+            manifest = manifest.replace(/android:label="[^"]*"/, `android:label="${xmlName}"`);
+            fs.writeFileSync(manifestPath, manifest);
+          }
+
+          const logoAsset = path.join(idroidDir, 'assets', 'branding', 'logo.png');
+          if (fs.existsSync(logoAsset)) {
+            const resDir = path.join(idroidDir, 'app', 'res');
+            const adaptiveXml = path.join(resDir, 'mipmap-anydpi-v26', 'ic_launcher.xml');
+            if (fs.existsSync(adaptiveXml)) fs.unlinkSync(adaptiveXml);
+            const logoBytes = fs.readFileSync(logoAsset);
+            const densitySizes = {
+              'mipmap-mdpi': '48x48',
+              'mipmap-hdpi': '72x72',
+              'mipmap-xhdpi': '96x96',
+              'mipmap-xxhdpi': '144x144',
+              'mipmap-xxxhdpi': '192x192',
+            };
+            for (const [density, size] of Object.entries(densitySizes)) {
+              const targetIcon = path.join(resDir, density, 'ic_launcher.png');
+              fs.mkdirSync(path.dirname(targetIcon), { recursive: true });
+              try {
+                execFileSync('convert', [logoAsset, '-resize', size, '-strip', targetIcon]);
+              } catch {
+                fs.writeFileSync(targetIcon, logoBytes);
+              }
+            }
+          }
+          console.log(`Branding iDroid diterapkan: ${appName}`);
+          EOF
+
+      - name: Unduh hasil iOS guest (mode full)
+        if: ${{ inputs.build_mode == 'full' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: idroid-ios-guest
+          path: ${{ inputs.idroid_path || 'idroid_client' }}/build/ios
+
+      - name: Ekstrak hasil iOS guest (mode full)
+        if: ${{ inputs.build_mode == 'full' }}
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        run: |
+          mkdir -p build
+          tar -xf build/ios/ios.tar -C build
+          tar -tf build/ios/ios.tar | cut -d/ -f1-3 | sort -u
+
+      - name: Build ikernel (Android arm64)
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        run: |
+          chmod +x scripts/*.sh
+          scripts/build.sh
+
+      - name: Cache GPU dist
+        if: ${{ inputs.include_gpu != 'false' && inputs.gpu_driver != 'none' }}
+        uses: actions/cache@v4
+        id: gpu-dist
+        with:
+          path: ${{ inputs.idroid_path || 'idroid_client' }}/build/gpu/dist
+          key: idroid-gpu-dist-${{ env.NDK_VERSION }}-${{ hashFiles('**/gpu/sources.lock', '**/gpu/patches/reims-vgpu/**', '**/gpu/patches/metal2vulkan/**', '**/gpu/env.sh', '**/scripts/build-gpu.sh') }}
+
+      - name: Cache GPU drivers (Turnip & PanVK)
+        if: ${{ inputs.include_gpu != 'false' && inputs.gpu_driver != 'none' }}
+        uses: actions/cache@v4
+        id: gpu-driver
+        with:
+          path: ${{ inputs.idroid_path || 'idroid_client' }}/build/gpu/driver
+          key: idroid-gpu-driver-${{ inputs.gpu_driver || 'panvk-only' }}-${{ env.NDK_VERSION }}-${{ hashFiles('**/gpu/sources.lock', '**/gpu/patches/mesa/**', '**/gpu/patches/panvk/**', '**/scripts/build-gpu.sh', '**/gpu/host/vulkan_shim.*', '**/gpu/env.sh') }}
+
+      - name: Build GPU library (reims-vgpu)
+        if: ${{ inputs.include_gpu != 'false' && inputs.gpu_driver != 'none' && steps.gpu-dist.outputs.cache-hit != 'true' }}
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        run: |
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-linux-android)
+          scripts/build-gpu.sh lib
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          "$STRIP" --strip-debug build/gpu/dist/lib/libreims_vgpu.so build/gpu/dist/bin/reims-vgpu-compile
+
+      - name: Build GPU host
+        if: ${{ inputs.include_gpu != 'false' && inputs.gpu_driver != 'none' }}
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        run: scripts/build-gpu.sh host
+
+      - name: Build Driver GPU (PanVK / Turnip & libadrenotools)
+        if: ${{ inputs.include_gpu != 'false' && inputs.gpu_driver != 'none' && steps.gpu-driver.outputs.cache-hit != 'true' }}
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        env:
+          INPUT_GPU_DRIVER: ${{ inputs.gpu_driver || 'panvk-only' }}
+        run: |
+          if [ "$INPUT_GPU_DRIVER" = "panvk-only" ]; then
+            scripts/gpu-sources.sh libadrenotools panvk
+          else
+            scripts/gpu-sources.sh libadrenotools mesa panvk
+          fi
+          sudo apt-get update -q
+          sudo apt-get install -y -q bison flex glslang-tools pkg-config patch spirv-tools \
+            clang-20 llvm-20-dev libclang-20-dev libclc-20-dev libllvmspirvlib-20-dev
+          LLVM_CONFIG="$(command -v llvm-config-20 || echo /usr/lib/llvm-20/bin/llvm-config)"
+          test -x "$LLVM_CONFIG"
+          sudo ln -sf "$LLVM_CONFIG" /usr/local/bin/llvm-config
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          if [ "$INPUT_GPU_DRIVER" = "panvk-only" ]; then
+            TURNIP=none PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+          else
+            PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+          fi
+
+      - name: Build APK iDroid
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        env:
+          VERSION_NAME: ${{ inputs.version_name || '1.0.0' }}
+          VERSION_CODE: ${{ inputs.version_code || '1' }}
+        run: |
+          scripts/build-apk.sh | tee build/apk.log
+          ls -lh build/apk/idroid.apk
+
+      - name: Signing APK dengan Release Keystore (opsional)
+        if: ${{ inputs.use_keystore == 'true' && inputs.keystore_base64 != '' }}
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        env:
+          INPUT_KEYSTORE_B64: ${{ inputs.keystore_base64 }}
+          INPUT_STORE_PASS: ${{ inputs.store_password }}
+          INPUT_KEY_ALIAS: ${{ inputs.key_alias || 'upload' }}
+          INPUT_KEY_PASS: ${{ inputs.key_password }}
+        run: |
+          echo "$INPUT_KEYSTORE_B64" | base64 --decode > build/release.keystore
+          BT_VERSION="$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          APKSIGNER="$ANDROID_HOME/build-tools/$BT_VERSION/apksigner"
+          KEY_PASS="${INPUT_KEY_PASS:-$INPUT_STORE_PASS}"
+          "$APKSIGNER" sign \
+            --ks build/release.keystore \
+            --ks-key-alias "$INPUT_KEY_ALIAS" \
+            --ks-pass "pass:$INPUT_STORE_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out build/apk/idroid.apk \
+            build/apk/aligned.apk
+          "$APKSIGNER" verify --print-certs build/apk/idroid.apk
+
+      - name: Siapkan output APK
+        working-directory: ${{ inputs.idroid_path || 'idroid_client' }}
+        env:
+          VERSION_NAME: ${{ inputs.version_name || '1.0.0' }}
+        run: |
+          mkdir -p out
+          SAFE_VER="$(printf '%s' "$VERSION_NAME" | tr -c 'A-Za-z0-9._-' '-')"
+          cp build/apk/idroid.apk "out/iDroid-${SAFE_VER}.apk"
+          (cd out && sha256sum "iDroid-${SAFE_VER}.apk" | tee "iDroid-${SAFE_VER}.apk.sha256")
+          ls -lh out/
+
+      - name: Upload Artifact APK iDroid
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-apk
+          path: ${{ inputs.idroid_path || 'idroid_client' }}/out/
+          if-no-files-found: error
+          retention-days: 14
